@@ -24,6 +24,14 @@ def load_artifact() -> dict:
         return json.load(f)
 
 
+def _open(rpc: str) -> Web3:
+    """One place that knows how to reach an EVM RPC."""
+    w3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 30}))
+    if not w3.is_connected():
+        raise ConnectionError(f"cannot reach RPC at {rpc}")
+    return w3
+
+
 def network_tag(rpc: str) -> str:
     """'anvil' for localhost RPCs, otherwise the host-derived tag."""
     if "127.0.0.1" in rpc or "localhost" in rpc:
@@ -112,9 +120,7 @@ class Chain:
 
     @classmethod
     def connect(cls, rpc: str, contract_address: str | None = None) -> Chain:
-        w3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 30}))
-        if not w3.is_connected():
-            raise ConnectionError(f"cannot reach RPC at {rpc}")
+        w3 = _open(rpc)
         addr = contract_address or deployed_address(network_tag(rpc))
         if not addr:
             raise SystemExit(
@@ -162,23 +168,28 @@ class Chain:
             base = 0
         return {"maxPriorityFeePerGas": tip, "maxFeePerGas": base * 2 + tip}
 
-    def _execute(self, fn, key: str) -> TxReceipt:
-        """Build, sign, send, and wait for a transaction.
+    @staticmethod
+    def _send(w3: Web3, fn, key: str) -> TxReceipt:
+        """Build, sign, send, and wait for one transaction.
 
-        The full tx lifecycle is encapsulated here so callers never see
-        nonce, gas params, or raw signing steps.
+        The single tx lifecycle for contract calls and deployment: callers
+        never see nonce, gas params, or raw signing steps.
         """
-        account = self._w3.eth.account.from_key(key)
+        account = w3.eth.account.from_key(key)
         tx = fn.build_transaction(
             {
                 "from": account.address,
-                "nonce": self._w3.eth.get_transaction_count(account.address),
-                **self._fee_params(self._w3),
+                "nonce": w3.eth.get_transaction_count(account.address),
+                **Chain._fee_params(w3),
             }
         )
         signed = account.sign_transaction(tx)
-        tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)
-        return self._w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+        tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+        return w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+
+    def _execute(self, fn, key: str) -> TxReceipt:
+        """Send a contract-call transaction through the shared lifecycle."""
+        return self._send(self._w3, fn, key)
 
     def register(self, key: str, repo_id: str, manifest_hash: str, metadata_uri: str = "") -> TxReceipt:
         fn = self._contract.functions.registerModel(repo_id, manifest_hash, metadata_uri or "")
@@ -196,28 +207,16 @@ class Chain:
 
     @classmethod
     def deploy(cls, rpc: str, key: str) -> tuple[str, Path]:
-        w3 = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 30}))
-        if not w3.is_connected():
-            raise ConnectionError(f"cannot reach RPC at {rpc}")
-        account = w3.eth.account.from_key(key)
+        w3 = _open(rpc)
         artifact = load_artifact()
         bytecode = artifact["bytecode"]
         if isinstance(bytecode, dict):
             bytecode = bytecode["object"]
         contract = w3.eth.contract(abi=artifact["abi"], bytecode=bytecode)
-        tx = contract.constructor().build_transaction(
-            {
-                "from": account.address,
-                "nonce": w3.eth.get_transaction_count(account.address),
-                **cls._fee_params(w3),
-            }
-        )
-        signed = account.sign_transaction(tx)
-        tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
-        receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+        receipt = cls._send(w3, contract.constructor(), key)
         address = receipt.contractAddress
         tag = network_tag(rpc)
-        path = save_deployed(tag, address, int(w3.eth.chain_id), tx_hash.hex())
+        path = save_deployed(tag, address, int(w3.eth.chain_id), receipt.transactionHash.hex())
         return address, path
 
 

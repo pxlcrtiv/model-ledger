@@ -367,6 +367,14 @@ class TestChainDeploy:
         assert path == tmp_path / "anvil.json"
         mock_save.assert_called_once()
 
+    def test_deploy_raises_when_rpc_down(self):
+        mock_w3 = MagicMock()
+        mock_w3.is_connected.return_value = False
+
+        with patch("model_ledger.chain.Web3", return_value=mock_w3), \
+             pytest.raises(ConnectionError):
+            Chain.deploy("http://127.0.0.1:8545", "0xkey")
+
 
 # ---------------------------------------------------------------------------
 # Fee params
