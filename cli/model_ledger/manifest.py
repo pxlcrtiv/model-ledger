@@ -80,21 +80,25 @@ def manifest_from_local_dir(directory: Path) -> list[dict]:
     return entries
 
 
-def manifest_from_hf(repo_id: str, max_download_mb: int = 50) -> list[dict]:
-    """Entry list from a Hugging Face repo.
+def plan_hf_entries(siblings: Iterable, max_download_mb: int = 50) -> tuple[list[dict], list[dict]]:
+    """Split Hugging Face file metadata into ready entries and pending downloads.
 
-    Uses the Hub's file metadata: LFS files already carry an authoritative
-    sha256, so nothing is downloaded for them. Small non-LFS files are
-    downloaded to a temp dir and hashed locally (bounded by max_download_mb).
+    Pure decision function — no network access. LFS files expose an
+    authoritative sha256 in their metadata, so they become manifest entries
+    immediately; every other file must be downloaded and hashed locally, and
+    is charged against the download budget as it is planned. A non-LFS file
+    larger than the remaining budget raises RuntimeError (the CLI surfaces
+    the message verbatim).
+
+    Returns `(entries, pending)`:
+      * entries — ready manifest entry dicts {path, sha256, size}, sorted by path
+      * pending  — {path, size} dicts of files that still need downloading,
+        sorted by path, with the budget already reserved for each
     """
-    from huggingface_hub import HfApi
-
-    api = HfApi()
-    info = api.model_info(repo_id, files_metadata=True)
-
     entries: list[dict] = []
+    pending: list[dict] = []
     budget = max_download_mb * 1024 * 1024
-    for s in sorted(info.siblings or [], key=lambda s: s.rfilename):
+    for s in sorted(siblings, key=lambda s: s.rfilename):
         path = s.rfilename
         size = s.size or 0
         # LFS files expose their real sha256 in metadata — trust it, no download.
@@ -107,10 +111,31 @@ def manifest_from_hf(repo_id: str, max_download_mb: int = 50) -> list[dict]:
                 f"--max-download-mb or use --local-dir with a local copy"
             )
         budget -= size
-        from huggingface_hub import hf_hub_download
-        import tempfile
+        pending.append({"path": path, "size": size})
+    return entries, pending
 
+
+def manifest_from_hf(repo_id: str, max_download_mb: int = 50) -> list[dict]:
+    """Entry list from a Hugging Face repo.
+
+    Uses the Hub's file metadata: LFS files already carry an authoritative
+    sha256, so nothing is downloaded for them. Small non-LFS files are
+    downloaded to a temp dir and hashed locally (bounded by max_download_mb).
+    The trust/budget policy lives in plan_hf_entries; this is the I/O shell
+    around it.
+    """
+    import tempfile
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    info = HfApi().model_info(repo_id, files_metadata=True)
+    entries, pending = plan_hf_entries(info.siblings or [], max_download_mb)
+
+    for item in pending:
         with tempfile.TemporaryDirectory() as tmp:
-            local = hf_hub_download(repo_id, path, cache_dir=tmp)
-            entries.append({"path": path, "sha256": sha256_file(Path(local)), "size": size})
+            local = hf_hub_download(repo_id, item["path"], cache_dir=tmp)
+            entries.append(
+                {"path": item["path"], "sha256": sha256_file(Path(local)), "size": item["size"]}
+            )
+    entries.sort(key=lambda e: e["path"])
     return entries
