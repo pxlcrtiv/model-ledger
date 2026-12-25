@@ -7,8 +7,10 @@ import pytest
 from model_ledger.manifest import (
     canonical_manifest,
     hash_manifest_bytes,
+    manifest_from_hf,
     manifest_from_local_dir,
     manifest_hash,
+    plan_hf_entries,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -73,3 +75,92 @@ def test_hash_stability_across_versions():
     h = manifest_hash(entries)
     assert h.startswith("0x") and len(h) == 66
     assert json.loads(canonical_manifest(entries))["files"][0]["path"] == "x"
+
+
+# ---------------------------------------------------------------------------
+# plan_hf_entries — the pure trust/budget policy behind manifest_from_hf
+# ---------------------------------------------------------------------------
+
+
+def _sibling(path, size, lfs_sha=None):
+    """Stand-in for huggingface_hub's RepoSibling (rfilename/size/lfs)."""
+    from types import SimpleNamespace
+
+    lfs = SimpleNamespace(sha256=lfs_sha) if lfs_sha else None
+    return SimpleNamespace(rfilename=path, size=size, lfs=lfs)
+
+
+def test_plan_hf_lfs_files_become_ready_entries():
+    siblings = [
+        _sibling("model.bin", 1000, lfs_sha="aa" * 32),
+        _sibling("config.json", 10),
+    ]
+    entries, pending = plan_hf_entries(siblings)
+    assert entries == [{"path": "model.bin", "sha256": "aa" * 32, "size": 1000}]
+    assert pending == [{"path": "config.json", "size": 10}]
+
+
+def test_plan_hf_output_sorted_by_path():
+    siblings = [
+        _sibling("z_lfs.bin", 1, lfs_sha="aa" * 32),
+        _sibling("a_lfs.bin", 2, lfs_sha="bb" * 32),
+        _sibling("m_small.txt", 3),
+        _sibling("b_small.txt", 4),
+    ]
+    entries, pending = plan_hf_entries(siblings)
+    assert [e["path"] for e in entries] == ["a_lfs.bin", "z_lfs.bin"]
+    assert [p["path"] for p in pending] == ["b_small.txt", "m_small.txt"]
+
+
+def test_plan_hf_reserves_budget_across_pending_files():
+    # 1 MB budget: two 512 KB files exactly fill it, next byte overflows.
+    fits = [
+        _sibling("big_a.bin", 512 * 1024),
+        _sibling("big_b.bin", 512 * 1024),
+    ]
+    entries, pending = plan_hf_entries(fits, max_download_mb=1)
+    assert entries == []
+    assert [p["path"] for p in pending] == ["big_a.bin", "big_b.bin"]
+
+    # the reserved budget is spent — one more byte tips it over
+    with pytest.raises(RuntimeError, match="big_c.bin"):
+        plan_hf_entries(fits + [_sibling("big_c.bin", 1)], max_download_mb=1)
+
+
+def test_plan_hf_rejects_oversized_non_lfs_file():
+    siblings = [_sibling("huge.bin", 10 * 1024 * 1024)]
+    with pytest.raises(RuntimeError, match="huge.bin is 10485760 bytes"):
+        plan_hf_entries(siblings, max_download_mb=1)
+
+
+def test_plan_hf_empty_metadata():
+    assert plan_hf_entries([]) == ([], [])
+
+
+def test_manifest_from_hf_merges_and_sorts(monkeypatch, tmp_path):
+    """The I/O shell: plan first, download pending files, merge sorted by path."""
+    import types
+    from unittest.mock import MagicMock
+
+    lfs_sha = "cd" * 32
+    siblings = [
+        _sibling("z_lfs.bin", 5, lfs_sha=lfs_sha),
+        _sibling("a_small.txt", 4),
+    ]
+
+    fake_api = MagicMock()
+    fake_api.model_info.return_value = types.SimpleNamespace(siblings=siblings)
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda: fake_api)
+
+    downloaded = tmp_path / "a_small.txt"
+    downloaded.write_text("data")
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda *a, **k: str(downloaded))
+
+    entries = manifest_from_hf("some/model")
+    assert [e["path"] for e in entries] == ["a_small.txt", "z_lfs.bin"]
+    assert entries[1]["sha256"] == lfs_sha
+    # a_small.txt hashed locally from the downloaded bytes
+    import hashlib
+
+    assert entries[0]["sha256"] == hashlib.sha256(b"data").hexdigest()
+    assert entries[0]["size"] == 4
